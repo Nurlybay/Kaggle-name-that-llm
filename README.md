@@ -40,12 +40,13 @@ python3 -m venv .venv && .venv/bin/pip install pandas scikit-learn pyarrow scipy
 | 2 | TF-IDF char+word + LinearSVC | 0.342 | |
 | 3 | + stylometric features (LogReg) | 0.376 | punctuation, lengths, typography |
 | 4 | + ComplementNB blend (w=0.05) | 0.379 | NB alone 0.255, tiny gain |
-| 5 | + prompt-group clustering + Hungarian | **0.490** | all rows kept; 0.448 with 30% rows dropped, 0.439 with 50% dropped |
+| 5 | + prompt-group clustering (per-fold, thr 0.85) + Hungarian | 0.490 | **Public LB 0.351** - CV was misleading: clustering was tuned on ~30-prompt folds and collapsed at test scale (see 6) |
+| 6 | clustering tuned at test scale (thr 0.5) + recursive split of clusters >18 | **0.484** | all rows; 0.444 with 30% dropped, 0.422 with 50% dropped. Now measured at ~150-prompt scale, so it should transfer to LB |
 
 ### Key finding: prompt groups
 Every prompt is answered by 18 *different* models, so inside one prompt group each author appears at most once.
-Clustering texts by topic (TF-IDF -> SVD -> average-link, distance threshold 0.85) recovers train prompts with
-ARI = 0.99; a one-to-one assignment (Hungarian) over the group then adds **+0.05 to +0.11** balanced accuracy.
+Clustering texts by topic (TF-IDF -> SVD -> average-link, distance threshold 0.5, oversize clusters re-split) recovers train prompts at
+test scale with ARI = 0.98 (per-fold tuning gave thr 0.85, ARI 0.99 on 30 prompts but only 0.24 on 150); a one-to-one assignment (Hungarian) over the group then adds **+0.05 to +0.11** balanced accuracy.
 Since the hidden test mix is unbalanced, the dropped-rows numbers are the realistic estimate.
 
 ### Weakest classes (per-class recall, CV)
@@ -60,3 +61,7 @@ claude-fable-5 0.21, glm-5.3 0.23, glm-5.3-flash 0.27; main confusions are withi
 - Transformer embeddings (DeBERTa / ModernBERT) fine-tuned with grouped CV.
 - Model-family confusion analysis (Claude vs Claude versions, Gemini flash variants are likely the hardest).
 - Final: ensemble, with class-prior handling for the shifted test mix.
+
+## Lesson (LB 0.351 vs CV 0.490)
+
+A validation that is easier or smaller than the test can hide a failing component. Any step whose behaviour depends on the number of rows (clustering!) must be tuned at the test's scale (~4000 rows, ~220 prompts).

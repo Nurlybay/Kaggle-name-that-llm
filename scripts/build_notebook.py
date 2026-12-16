@@ -109,10 +109,25 @@ md("""## 4. Recovering prompt groups
 
 Texts answering the same prompt share topic vocabulary. We embed with TF-IDF (content words) → SVD, then
 average-link agglomerative clustering with a distance threshold (unknown number of prompts in test).
-The threshold is tuned on train by Adjusted Rand Index, with 30% of rows randomly removed to mimic
-the unbalanced test.""")
+The threshold is tuned by Adjusted Rand Index on ALL of train (and a 70% subsample) so the clustering scale
+matches the real test (~4000 rows). Tuning per CV fold (~30 prompts) gave thr=0.85, which fell apart at test
+scale (ARI 0.24; LB 0.351). Clusters > 18 rows are impossible, so they are recursively re-split.""")
 code('''topic_vec = TfidfVectorizer(stop_words="english", sublinear_tf=True, min_df=2, max_df=0.3)
 topic_vec.fit(pd.concat([train.text, test.text]))
+
+def split_big(Z, cl, cap=K, rounds=3):
+    """Clusters larger than 18 are impossible (one answer per model per prompt) -> re-split them."""
+    for _ in range(rounds):
+        out, nxt = cl.copy(), cl.max() + 1
+        for c in np.unique(cl):
+            idx = np.where(cl == c)[0]
+            if len(idx) > cap:
+                sub = AgglomerativeClustering(n_clusters=int(np.ceil(len(idx) / cap)), metric="cosine",
+                                              linkage="average").fit_predict(Z[idx])
+                for s_ in np.unique(sub):
+                    out[idx[sub == s_]] = nxt; nxt += 1
+        cl = out
+    return cl
 
 def group_prompts(texts, thr, dims=100):
     n = len(texts)
@@ -121,18 +136,21 @@ def group_prompts(texts, thr, dims=100):
     d = min(dims, X.shape[1] - 1, n - 1)
     Z = TruncatedSVD(d, random_state=0).fit_transform(X)
     Z /= np.linalg.norm(Z, axis=1, keepdims=True) + 1e-9
-    return AgglomerativeClustering(n_clusters=None, distance_threshold=thr, metric="cosine",
-                                   linkage="average").fit_predict(Z)
+    cl = AgglomerativeClustering(n_clusters=None, distance_threshold=thr, metric="cosine",
+                                 linkage="average").fit_predict(Z)
+    return split_big(Z, cl)
 
+# IMPORTANT: cluster at the scale of the real test (thousands of rows, ~200 prompts), NOT per CV fold.
+# Per-fold (~30 prompts) tuning picked thr=0.85, which collapses at test scale (ARI 0.99 -> 0.24).
 rng = np.random.RandomState(0)
-sub_idx = [np.sort(rng.choice(b, int(len(b) * 0.7), replace=False)) for _, b in folds]
 rows = []
-for thr in [0.5, 0.6, 0.7, 0.8, 0.85, 0.9]:
-    aris, sizes = [], []
-    for b in sub_idx:
+for thr in [0.3, 0.4, 0.5, 0.6, 0.7]:
+    aris, over = [], []
+    for keep in [1.0, 0.7]:
+        b = np.sort(rng.choice(len(train), int(len(train) * keep), replace=False))
         cl = group_prompts(train.text.iloc[b], thr)
-        aris.append(adjusted_rand_score(train.prompt_id.iloc[b], cl)); sizes.append(np.bincount(cl).max())
-    rows.append((thr, np.mean(aris), np.mean(sizes)))
+        aris.append(adjusted_rand_score(train.prompt_id.iloc[b], cl)); over.append(np.bincount(cl).max())
+    rows.append((thr, np.mean(aris), max(over)))
 g = pd.DataFrame(rows, columns=["thr", "ARI", "max_cluster"]).round(3); print(g.to_string(index=False))
 THR = g.loc[g.ARI.idxmax(), "thr"]; print("threshold:", THR)''')
 
@@ -149,22 +167,18 @@ code('''def joint_assign(P, cl, cap=K):
     return pred
 
 def eval_joint(P, thr, keep_frac=None, seed=1):
-    rng = np.random.RandomState(seed); ys, pa, pj = [], [], []
-    for _, b in folds:
-        if keep_frac: b = np.sort(rng.choice(b, int(len(b) * keep_frac), replace=False))
-        cl = group_prompts(train.text.iloc[b], thr)
-        ys.append(yi[b]); pa.append(P[b].argmax(1)); pj.append(joint_assign(P[b], cl))
-    ys, pa, pj = map(np.concatenate, (ys, pa, pj))
-    return balanced_accuracy_score(ys, pa), balanced_accuracy_score(ys, pj)
+    rng = np.random.RandomState(seed)
+    b = np.arange(len(train)) if not keep_frac else np.sort(rng.choice(len(train), int(len(train) * keep_frac), replace=False))
+    cl = group_prompts(train.text.iloc[b], thr)       # one clustering over all rows = test-like scale
+    pa, pj = P[b].argmax(1), joint_assign(P[b], cl)
+    return balanced_accuracy_score(yi[b], pa), balanced_accuracy_score(yi[b], pj)
 
 for kf in [None, 0.7, 0.5]:
     a, j = eval_joint(oof_ens, THR, kf)
     print(f"rows kept={kf or 1.0:>4}: argmax={a:.4f} -> joint={j:.4f}  (+{j-a:.4f})")''')
 
 md("## 6. Where do we still fail? (per-class recall + top confusions)")
-code('''pj_all = np.zeros(len(train), int)
-for _, b in folds:
-    pj_all[b] = joint_assign(oof_ens[b], group_prompts(train.text.iloc[b], THR))
+code('''pj_all = joint_assign(oof_ens, group_prompts(train.text, THR))
 cm = confusion_matrix(yi, pj_all, normalize="true")
 rec = pd.Series(np.diag(cm), index=LABELS).sort_values()
 print(rec.round(2).to_string())
