@@ -18,7 +18,9 @@ and try to win.
 ## Layout
 
 ```
-src/baseline.py   TF-IDF (char 1-5 + word 1-2) + LogReg / LinearSVC, 5-fold GroupKFold
+src/baseline.py                    TF-IDF (char 1-5 + word 1-2) + LogReg / LinearSVC, 5-fold GroupKFold
+notebooks/02_improved_pipeline.ipynb  v2: style features + ensemble + prompt-group recovery + Hungarian assignment
+scripts/build_notebook.py          regenerates the notebook (edit code there, then re-execute)
 data/             competition files (git-ignored, download from Kaggle)
 ```
 
@@ -36,11 +38,25 @@ python3 -m venv .venv && .venv/bin/pip install pandas scikit-learn pyarrow scipy
 |---|----------|----------------------------------------|-------|
 | 1 | TF-IDF char+word + LogReg (C=20) | 0.353 | chance = 0.056 |
 | 2 | TF-IDF char+word + LinearSVC | 0.342 | |
+| 3 | + stylometric features (LogReg) | 0.376 | punctuation, lengths, typography |
+| 4 | + ComplementNB blend (w=0.05) | 0.379 | NB alone 0.255, tiny gain |
+| 5 | + prompt-group clustering + Hungarian | **0.490** | all rows kept; 0.448 with 30% rows dropped, 0.439 with 50% dropped |
+
+### Key finding: prompt groups
+Every prompt is answered by 18 *different* models, so inside one prompt group each author appears at most once.
+Clustering texts by topic (TF-IDF -> SVD -> average-link, distance threshold 0.85) recovers train prompts with
+ARI = 0.99; a one-to-one assignment (Hungarian) over the group then adds **+0.05 to +0.11** balanced accuracy.
+Since the hidden test mix is unbalanced, the dropped-rows numbers are the realistic estimate.
+
+### Weakest classes (per-class recall, CV)
+claude-fable-5 0.21, glm-5.3 0.23, glm-5.3-flash 0.27; main confusions are within a family
+(gemini-3.7 <-> 3.8-flash, glm-5.3 <-> flash, gpt-5.6 luna/sol/terra).
 
 ## Ideas / TODO
 
-- Stylometric features: punctuation (em-dash, colons, quotes), sentence/word length stats, markdown, lists.
-- Naive Bayes / NB-SVM, calibrated probability ensembles.
+- Sibling-pair specialists (gemini flash trio, glm pair, gpt-5.6 trio, claude): dedicated binary/ternary classifiers.
+- Use *within-group relative* features (a text vs. the other 17 answers to the same prompt) to cancel topic effects.
+- Probability calibration (temperature) before the Hungarian step; prior correction for the shifted test mix.
 - Transformer embeddings (DeBERTa / ModernBERT) fine-tuned with grouped CV.
 - Model-family confusion analysis (Claude vs Claude versions, Gemini flash variants are likely the hardest).
 - Final: ensemble, with class-prior handling for the shifted test mix.
